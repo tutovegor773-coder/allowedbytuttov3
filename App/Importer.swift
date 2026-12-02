@@ -219,4 +219,284 @@ enum OCR {
         req.usesLanguageCorrection = false
         try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
         return (req.results ?? []).compactMap { o in
-            guard let c =
+            guard let c = o.topCandidates(1).first else { return nil }
+            let b = o.boundingBox
+            return TextBox(text: c.string, rect: CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height))
+        }
+    }
+
+    /// Применяет ориентацию EXIF и ограничивает размер.
+    static func normalize(_ img: UIImage) -> UIImage {
+        let w = img.size.width * img.scale, h = img.size.height * img.scale
+        let s = min(1, 3200 / max(w, h))
+        let size = CGSize(width: w * s, height: h * s)
+        let f = UIGraphicsImageRendererFormat()
+        f.scale = 1
+        f.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            img.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
+
+enum OCRParser {
+    static func lessons(boxes: [TextBox], className: String) -> [Lesson] {
+        let target = GridParser.norm(className)
+        guard !target.isEmpty else { return [] }
+        var best: [Lesson] = []
+        for h in boxes where GridParser.norm(h.text) == target {
+            best = bestOf(best, extract(boxes, header: h))
+        }
+        return best
+    }
+
+    private static func extract(_ boxes: [TextBox], header h: TextBox) -> [Lesson] {
+        // Строка заголовков классов → границы столбца нужного класса.
+        let tol = max(h.rect.height * 0.8, 0.008)
+        let headerRow = boxes
+            .filter { abs($0.rect.midY - h.rect.midY) < tol && GridParser.isClassHeader($0.text) }
+            .sorted { $0.rect.midX < $1.rect.midX }
+        guard let idx = headerRow.firstIndex(where: { $0.rect == h.rect }) else { return [] }
+        let xs = headerRow.map { $0.rect.midX }
+        let leftGap = idx > 0 ? (xs[idx] - xs[idx - 1]) / 2 : (idx + 1 < xs.count ? (xs[idx + 1] - xs[idx]) / 2 : 0.06)
+        let rightGap = idx + 1 < xs.count ? (xs[idx + 1] - xs[idx]) / 2 : leftGap
+        let left = xs[idx] - leftGap, right = xs[idx] + rightGap
+
+        // Номера уроков: самая «населённая» колонка цифр слева от столбца класса.
+        let cands = boxes.filter {
+            $0.rect.midX < left && $0.rect.midY > h.rect.midY && GridParser.lessonNumber($0.text) != nil
+        }
+        let groups = Dictionary(grouping: cands) { Int(($0.rect.midX / 0.03).rounded()) }
+        guard let group = groups.max(by: { $0.value.count < $1.value.count })?.value, !group.isEmpty else { return [] }
+        let mean = group.map { $0.rect.midX }.reduce(0, +) / CGFloat(group.count)
+        let anchors = cands.filter { abs($0.rect.midX - mean) < 0.03 }.sorted { $0.rect.midY < $1.rect.midY }
+        guard anchors.count >= 2 else { return [] }
+
+        var result: [Lesson] = []
+        var weekday = 1, last = 0
+        for (k, a) in anchors.enumerated() {
+            guard let n = GridParser.lessonNumber(a.text) else { continue }
+            if n <= last && last > 0 { weekday += 1 }
+            if weekday > 7 { break }
+            last = n
+
+            let gapUp = k > 0 ? (a.rect.midY - anchors[k - 1].rect.midY) / 2
+                              : (k + 1 < anchors.count ? (anchors[k + 1].rect.midY - a.rect.midY) / 2 : 0.03)
+            let gapDown = k + 1 < anchors.count ? (anchors[k + 1].rect.midY - a.rect.midY) / 2 : gapUp
+            let top = a.rect.midY - gapUp, bottom = a.rect.midY + gapDown
+
+            let cell = boxes
+                .filter { $0.rect.midX >= left && $0.rect.midX <= right && $0.rect.midY >= top && $0.rect.midY < bottom }
+                .sorted { ($0.rect.midY, $0.rect.midX) < ($1.rect.midY, $1.rect.midX) }
+            let p = CellParser.parse(cell.map { $0.text }.joined(separator: "\n"))
+            if !p.subject.isEmpty {
+                result.append(Lesson(weekday: weekday, number: n, subject: p.subject, teacher: p.teacher, room: p.room))
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - CSV
+
+enum CSVReader {
+    static func grid(_ text: String) -> [[String]] {
+        let lines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        let first = lines.first ?? ""
+        let candidates: [Character] = [";", "\t", ","]
+        let delim = candidates.max { a, b in first.filter { $0 == a }.count < first.filter { $0 == b }.count } ?? ";"
+        return lines.map { line in
+            var out: [String] = []
+            var cur = ""
+            var quoted = false
+            for ch in line {
+                if ch == "\"" { quoted.toggle() }
+                else if ch == delim && !quoted { out.append(cur); cur = "" }
+                else { cur.append(ch) }
+            }
+            out.append(cur)
+            return out.map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+    }
+}
+
+// MARK: - ZIP (нужен для .xlsx и .docx; без сторонних библиотек)
+
+struct ZipArchive {
+    private let bytes: [UInt8]
+    private var entries: [String: (method: Int, csize: Int, usize: Int, offset: Int)] = [:]
+    var names: [String] { Array(entries.keys) }
+
+    private func u16(_ i: Int) -> Int {
+        guard i >= 0, i + 2 <= bytes.count else { return 0 }
+        return Int(bytes[i]) | Int(bytes[i + 1]) << 8
+    }
+    private func u32(_ i: Int) -> Int {
+        guard i >= 0, i + 4 <= bytes.count else { return 0 }
+        return Int(bytes[i]) | Int(bytes[i + 1]) << 8 | Int(bytes[i + 2]) << 16 | Int(bytes[i + 3]) << 24
+    }
+
+    init?(data: Data) {
+        bytes = [UInt8](data)
+        guard bytes.count > 22 else { return nil }
+        var eocd = -1
+        var i = bytes.count - 22
+        while i >= max(0, bytes.count - 22 - 65535) {
+            if u32(i) == 0x06054b50 { eocd = i; break }
+            i -= 1
+        }
+        guard eocd >= 0 else { return nil }
+        let count = u16(eocd + 10)
+        var p = u32(eocd + 16)
+        for _ in 0..<count {
+            guard p + 46 <= bytes.count, u32(p) == 0x02014b50 else { break }
+            let method = u16(p + 10), csize = u32(p + 20), usize = u32(p + 24)
+            let nl = u16(p + 28), el = u16(p + 30), cl = u16(p + 32), off = u32(p + 42)
+            guard p + 46 + nl <= bytes.count else { break }
+            let name = String(decoding: bytes[(p + 46)..<(p + 46 + nl)], as: UTF8.self)
+            entries[name] = (method, csize, usize, off)
+            p += 46 + nl + el + cl
+        }
+    }
+
+    func data(for name: String) -> Data? {
+        guard let e = entries[name], e.offset + 30 <= bytes.count, u32(e.offset) == 0x04034b50 else { return nil }
+        let start = e.offset + 30 + u16(e.offset + 26) + u16(e.offset + 28)
+        guard start + e.csize <= bytes.count else { return nil }
+        let comp = Array(bytes[start..<(start + e.csize)])
+        if e.method == 0 { return Data(comp) }
+        guard e.method == 8, !comp.isEmpty else { return nil }
+        var out = [UInt8](repeating: 0, count: max(e.usize, 1))
+        let n = comp.withUnsafeBufferPointer { s in
+            out.withUnsafeMutableBufferPointer { d in
+                compression_decode_buffer(d.baseAddress!, d.count, s.baseAddress!, s.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        return n > 0 ? Data(out[0..<n]) : nil
+    }
+}
+
+// MARK: - XLSX
+
+enum XLSXReader {
+    static func grids(_ zip: ZipArchive) -> [[[String]]] {
+        var shared: [String] = []
+        if let d = zip.data(for: "xl/sharedStrings.xml") {
+            let p = SharedStringsParser(); p.run(d); shared = p.strings
+        }
+        var result: [[[String]]] = []
+        let sheets = zip.names.filter { $0.hasPrefix("xl/worksheets/sheet") && $0.hasSuffix(".xml") }.sorted()
+        for name in sheets {
+            guard let d = zip.data(for: name) else { continue }
+            let p = SheetParser(shared: shared); p.run(d)
+            result.append(p.grid())
+        }
+        return result
+    }
+}
+
+final class SharedStringsParser: NSObject, XMLParserDelegate {
+    var strings: [String] = []
+    private var current = ""
+    private var inT = false
+
+    func run(_ d: Data) { let p = XMLParser(data: d); p.delegate = self; p.parse() }
+
+    func parser(_ parser: XMLParser, didStartElement e: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String] = [:]) {
+        if e == "si" { current = "" } else if e == "t" { inT = true }
+    }
+    func parser(_ parser: XMLParser, foundCharacters s: String) { if inT { current += s } }
+    func parser(_ parser: XMLParser, didEndElement e: String, namespaceURI: String?, qualifiedName: String?) {
+        if e == "t" { inT = false } else if e == "si" { strings.append(current) }
+    }
+}
+
+final class SheetParser: NSObject, XMLParserDelegate {
+    let shared: [String]
+    private var cells: [Int: [Int: String]] = [:]
+    private var ref = "", type = "", text = ""
+    private var inV = false, inT = false
+
+    init(shared: [String]) { self.shared = shared }
+    func run(_ d: Data) { let p = XMLParser(data: d); p.delegate = self; p.parse() }
+
+    func parser(_ parser: XMLParser, didStartElement e: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String] = [:]) {
+        switch e {
+        case "c": ref = attributes["r"] ?? ""; type = attributes["t"] ?? ""; text = ""
+        case "v": inV = true
+        case "t": inT = true
+        default: break
+        }
+    }
+    func parser(_ parser: XMLParser, foundCharacters s: String) { if inV || inT { text += s } }
+    func parser(_ parser: XMLParser, didEndElement e: String, namespaceURI: String?, qualifiedName: String?) {
+        switch e {
+        case "v": inV = false
+        case "t": inT = false
+        case "c":
+            var value = text
+            if type == "s", let i = Int(text.trimmingCharacters(in: .whitespaces)), i < shared.count { value = shared[i] }
+            let (r, c) = Self.position(ref)
+            if r >= 0 && c >= 0 && !value.isEmpty { cells[r, default: [:]][c] = value }
+        default: break
+        }
+    }
+
+    static func position(_ ref: String) -> (Int, Int) {
+        var col = 0, rowStr = ""
+        for ch in ref.uppercased() {
+            if let a = ch.asciiValue, a >= 65, a <= 90 { col = col * 26 + Int(a - 64) } else { rowStr.append(ch) }
+        }
+        return ((Int(rowStr) ?? 0) - 1, col - 1)
+    }
+
+    func grid() -> [[String]] {
+        guard let maxR = cells.keys.max() else { return [] }
+        let maxC = cells.values.flatMap { $0.keys }.max() ?? 0
+        return (0...maxR).map { r in (0...maxC).map { c in cells[r]?[c] ?? "" } }
+    }
+}
+
+// MARK: - DOCX (таблицы)
+
+final class DocxParser: NSObject, XMLParserDelegate {
+    var tables: [[[String]]] = []
+    private var depth = 0
+    private var rows: [[String]] = []
+    private var row: [String] = []
+    private var cell = ""
+    private var span = 1
+    private var inT = false
+
+    func run(_ d: Data) { let p = XMLParser(data: d); p.delegate = self; p.parse() }
+
+    func parser(_ parser: XMLParser, didStartElement e: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String] = [:]) {
+        switch e {
+        case "w:tbl": depth += 1; if depth == 1 { rows = [] }
+        case "w:tr" where depth == 1: row = []
+        case "w:tc" where depth == 1: cell = ""; span = 1
+        case "w:gridSpan" where depth == 1: span = Int(attributes["w:val"] ?? "1") ?? 1
+        case "w:t": inT = true
+        case "w:br": if depth >= 1 { cell += "\n" }
+        case "w:tab": if depth >= 1 { cell += " " }
+        default: break
+        }
+    }
+    func parser(_ parser: XMLParser, foundCharacters s: String) { if inT && depth >= 1 { cell += s } }
+    func parser(_ parser: XMLParser, didEndElement e: String, namespaceURI: String?, qualifiedName: String?) {
+        switch e {
+        case "w:t": inT = false
+        case "w:p": if depth >= 1 { cell += "\n" }
+        case "w:tc" where depth == 1:
+            row.append(cell.trimmingCharacters(in: .whitespacesAndNewlines))
+            if span > 1 { row += Array(repeating: "", count: span - 1) }
+        case "w:tr" where depth == 1: rows.append(row)
+        case "w:tbl":
+            if depth == 1 { tables.append(rows) }
+            depth -= 1
+        default: break
+        }
+    }
+}
